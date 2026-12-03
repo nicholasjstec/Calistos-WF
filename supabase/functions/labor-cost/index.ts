@@ -5,7 +5,7 @@
 // per-shift detail. Auth is a single bearer token (LABOR_READ_TOKEN secret),
 // unrelated to any user login or the app's anon/service role keys.
 //
-// totalCost = gross wages + tips for every shift on `date`. Hours come from
+// totalCost = gross wages + tips (daily and catering) for every shift on `date`. Hours come from
 // actual clocked time in `time_entries` when it exists for that shift's
 // worker on that day, else the scheduled shift length — mirroring exactly
 // what the Payroll tab shows a manager for that day.
@@ -113,7 +113,7 @@ Deno.serve(async (req) => {
         .in("user_id", userIds)
         .lt("clock_in", d1Iso)
         .or(`clock_out.is.null,clock_out.gt.${new Date(d0).toISOString()}`),
-      supabase.from("pay").select("shift_id,tips").in("shift_id", shiftIds),
+      supabase.from("pay").select("shift_id,tips,catering_tips").in("shift_id", shiftIds),
     ]);
   if (ratesErr || entriesErr || payErr) {
     console.error("labor-cost: lookup query failed", ratesErr || entriesErr || payErr);
@@ -123,7 +123,7 @@ Deno.serve(async (req) => {
   const rateByUser: Record<string, number> = {};
   (rates || []).forEach((r) => { rateByUser[r.user_id] = Number(r.rate) || 0; });
   const tipsByShift: Record<string, number> = {};
-  (pay || []).forEach((p) => { tipsByShift[p.shift_id] = Number(p.tips) || 0; });
+  (pay || []).forEach((p) => { tipsByShift[p.shift_id] = (Number(p.tips) || 0) + (Number(p.catering_tips) || 0); });
 
   let totalCost = 0;
   for (const s of shifts) {

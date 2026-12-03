@@ -14,7 +14,7 @@ Authorization: Bearer <LABOR_READ_TOKEN>
 { "date": "2026-08-12", "totalCost": 412.50 }
 ```
 
-`totalCost` is gross wages + tips for every shift on that date. Hours come
+`totalCost` is gross wages + tips (daily and catering) for every shift on that date. Hours come
 from actual clocked time (`time_entries`) when it exists for that shift's
 worker on that day, otherwise the scheduled shift length — matching what
 the Payroll tab shows a manager for that day. No names, rates, or
