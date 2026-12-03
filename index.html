@@ -87,7 +87,7 @@ async function loadAll() {
             b = b.order(order.col, { ascending: order.asc !== false });
         return b;
     };
-    const [profiles, pp, roles, shifts, availability, trades, pay, affs, notifs, anns, channels, cmembers, messages, published, settings, timeEntries, timeOff, documents, docFolders,] = await Promise.all([
+    const [profiles, pp, roles, shifts, availability, trades, pay, affs, notifs, anns, channels, cmembers, messages, published, settings, timeEntries, timeOff, documents, docFolders, cateringTips,] = await Promise.all([
         q("profiles"), q("private_pay"), q("roles"), q("shifts"),
         q("availability"), q("trades"), q("pay"), q("pay_affirmations"),
         q("notifications", "*", { col: "created_at", asc: false }),
@@ -96,6 +96,7 @@ async function loadAll() {
         q("settings"), q("time_entries", "*", { col: "clock_in", asc: false }), q("time_off", "*", { col: "created_at", asc: false }),
         q("documents", "*", { col: "created_at", asc: false }),
         q("document_folders", "*", { col: "created_at" }),
+        q("catering_tips"),
     ]);
     const err = [profiles, pp, roles, shifts, availability, trades, pay, affs, notifs, anns, channels, cmembers, messages, published].find((r) => r.error);
     if (err)
@@ -118,9 +119,9 @@ async function loadAll() {
         (avail[a.user_id] = avail[a.user_id] || {})[a.dow] = { on: a.available, s: a.start_time, e: a.end_time };
     });
     const payMap = {};
-    (pay.data || []).forEach((p) => { payMap[p.shift_id] = { tips: Number(p.tips) || 0, paid: p.paid, affirmed: [] }; });
+    (pay.data || []).forEach((p) => { payMap[p.shift_id] = { tips: Number(p.tips) || 0, catering: Number(p.catering_tips) || 0, paid: p.paid, affirmed: [] }; });
     (affs.data || []).forEach((a) => {
-        (payMap[a.shift_id] = payMap[a.shift_id] || { tips: 0, paid: false, affirmed: [] }).affirmed.push(a.user_id);
+        (payMap[a.shift_id] = payMap[a.shift_id] || { tips: 0, catering: 0, paid: false, affirmed: [] }).affirmed.push(a.user_id);
     });
     const pubMap = {};
     (published.data || []).forEach((p) => { pubMap[p.week_key] = new Date(p.released_at).getTime(); });
@@ -131,6 +132,8 @@ async function loadAll() {
         availability: avail,
         trades: (trades.data || []).map((t) => ({ id: t.id, shiftId: t.shift_id, fromUserId: t.from_user, toUserId: t.to_user, status: t.status })),
         pay: payMap,
+        // one catering tip amount per day, keyed by date (managers only)
+        cateringTips: Object.fromEntries((cateringTips.data || []).map((c) => [c.tip_date, Number(c.amount) || 0])),
         published: pubMap,
         notifications: (notifs.data || []).map((n) => ({ id: n.id, userId: n.user_id, type: n.type, text: n.body, ts: new Date(n.created_at).getTime(), read: n.read })),
         announcements: (anns.data || []).map((a) => ({ id: a.id, authorId: a.author_id, title: a.title, body: a.body || "", ts: new Date(a.created_at).getTime() })),
@@ -177,6 +180,8 @@ function makeActions(meId) {
         removeChannelMember: (channelId, userId) => supabase.from("channel_members").delete().eq("channel_id", channelId).eq("user_id", userId),
         // pay
         setTip: (shiftId, tips) => supabase.from("pay").upsert({ shift_id: shiftId, tips }, { onConflict: "shift_id" }),
+        setCateringTips: (rows) => supabase.from("pay").upsert(rows.map((r) => ({ shift_id: r.shiftId, catering_tips: r.amount })), { onConflict: "shift_id" }),
+        setCateringDays: (rows) => supabase.from("catering_tips").upsert(rows.map((r) => ({ tip_date: r.date, amount: r.amount })), { onConflict: "tip_date" }),
         setWeekPaid: (shiftIds, paid) => supabase.from("pay").upsert(shiftIds.map((id) => ({ shift_id: id, paid })), { onConflict: "shift_id" }),
         affirmPay: async (shiftId, on) => on
             ? supabase.from("pay_affirmations").upsert({ shift_id: shiftId, user_id: meId }, { onConflict: "shift_id,user_id" })
@@ -278,7 +283,25 @@ function fmtTime(t) { const [h, m] = t.split(":").map(Number); const ap = h >= 1
 const money = (n) => `$${(n || 0).toFixed(2)}`;
 const todayKey = () => toKey(new Date());
 const rateOf = (db, userId) => db.users.find((u) => u.id === userId)?.rate || 0;
-const payFor = (db, id) => db.pay?.[id] || { tips: 0, paid: false, affirmed: [] };
+const payFor = (db, id) => db.pay?.[id] || { tips: 0, catering: 0, paid: false, affirmed: [] };
+// Prep staff don't share the daily tip pool. Their hours feed the weekly catering pool instead.
+const isPrepShift = (s) => String(s.role || "").trim().toLowerCase() === "prep";
+// Everything a shift earns on top of wages: regular tips plus its cut of the weekly catering pool.
+const tipsOf = (db, id) => (payFor(db, id).tips || 0) + (payFor(db, id).catering || 0);
+// Hours for one shift. hoursWorked() returns the whole day's clocked time for the person, so when
+// someone has several shifts in a day, split that time between them by scheduled length.
+function shiftHours(db, s) {
+    const mine = db.shifts.filter((x) => x.userId === s.userId && x.date === s.date);
+    if (mine.length < 2)
+        return hoursWorked(db, s);
+    const d0 = new Date(s.date + "T00:00").getTime(), d1 = d0 + 86400000;
+    const clocked = (db.timeEntries || []).some((t) => t.userId === s.userId && t.in < d1 && (t.out || Date.now()) > d0);
+    const own = hoursBetween(s.start, s.end);
+    if (!clocked)
+        return own;
+    const totalSched = mine.reduce((a, x) => a + hoursBetween(x.start, x.end), 0);
+    return Math.round((totalSched ? own / totalSched : 1 / mine.length) * hoursWorked(db, s) * 100) / 100;
+}
 function milesBetween(lat1, lng1, lat2, lng2) {
     const r = (d) => (d * Math.PI) / 180;
     return 3958.8 * 2 * Math.asin(Math.sqrt(Math.sin(r(lat2 - lat1) / 2) ** 2 +
@@ -1329,21 +1352,26 @@ function PayrollView({ db, actions }) {
     const week = weekDates(offset);
     const weekKeys = week.map(toKey);
     const [tipsModal, setTipsModal] = useState(false);
+    const [cateringModal, setCateringModal] = useState(false);
     const weekShifts = db.shifts.filter((s) => weekKeys.includes(s.date)).sort((a, b) => a.date.localeCompare(b.date) || a.start.localeCompare(b.start));
     const byUser = {};
     weekShifts.forEach((s) => { (byUser[s.userId] = byUser[s.userId] || []).push(s); });
     const userById = (id) => db.users.find((u) => u.id === id);
     const sBase = (s) => hoursWorked(db, s) * rateOf(db, s.userId);
-    const sTotal = (s) => sBase(s) + (payFor(db, s.id).tips || 0);
+    const sTotal = (s) => sBase(s) + tipsOf(db, s.id);
     const allPaid = weekShifts.length > 0 && weekShifts.every((s) => payFor(db, s.id).paid);
     const somePaid = weekShifts.some((s) => payFor(db, s.id).paid);
     const status = weekShifts.length === 0 ? { c: C.silver, bg: C.silverLt, fg: C.steel, t: "No shifts this week" } : allPaid ? { c: C.green, bg: C.greenSoft, fg: C.green, t: "Everyone paid — week complete" } : somePaid ? { c: C.amber, bg: C.amberSoft, fg: C.amber, t: "Partially paid" } : { c: C.muted, bg: C.boneSoft, fg: C.steel, t: "Not paid yet" };
     const teamWages = weekShifts.reduce((a, s) => a + sBase(s), 0);
-    const teamTips = weekShifts.reduce((a, s) => a + (payFor(db, s.id).tips || 0), 0);
+    const teamTips = weekShifts.reduce((a, s) => a + tipsOf(db, s.id), 0);
     return (React.createElement("div", null,
-        React.createElement(SectionTitle, { title: "Payroll", sub: "Wages, tips, and a record of who's been paid.", action: React.createElement(Btn, { small: true, variant: "steel", onClick: () => setTipsModal(true) },
-                React.createElement(CircleDollarSign, { size: 15 }),
-                " Tips") }),
+        React.createElement(SectionTitle, { title: "Payroll", sub: "Wages, tips, and a record of who's been paid.", action: React.createElement("div", { style: { display: "flex", gap: 7 } },
+                React.createElement(Btn, { small: true, variant: "steel", onClick: () => setTipsModal(true) },
+                    React.createElement(CircleDollarSign, { size: 15 }),
+                    " Tips"),
+                React.createElement(Btn, { small: true, variant: "steel", onClick: () => setCateringModal(true) },
+                    React.createElement(Coffee, { size: 15 }),
+                    " Catering")) }),
         React.createElement("div", { style: { display: "flex", gap: 6, marginBottom: 14 } },
             React.createElement("button", { className: "cw-chip", onClick: () => setSub("week"), style: { background: sub === "week" ? C.maroon : C.card, color: sub === "week" ? C.boneSoft : C.ink, borderColor: sub === "week" ? C.maroon : C.line } },
                 React.createElement(Wallet, { size: 13 }),
@@ -1404,7 +1432,7 @@ function PayrollView({ db, actions }) {
             Object.keys(byUser).length === 0 ? React.createElement(Empty, { icon: React.createElement(Wallet, { size: 30 }), text: "No shifts in this pay week." }) : (React.createElement("div", { style: { display: "grid", gap: 14 } }, Object.entries(byUser).map(([userId, shifts]) => {
                 const u = userById(userId);
                 const base = shifts.reduce((a, s) => a + sBase(s), 0);
-                const tips = shifts.reduce((a, s) => a + (payFor(db, s.id).tips || 0), 0);
+                const tips = shifts.reduce((a, s) => a + tipsOf(db, s.id), 0);
                 const total = base + tips;
                 const hrs = shifts.reduce((a, s) => a + hoursWorked(db, s), 0);
                 const userPaid = shifts.every((s) => payFor(db, s.id).paid);
@@ -1441,8 +1469,9 @@ function PayrollView({ db, actions }) {
                                         money(rateOf(db, s.userId)),
                                         " = ",
                                         money(sBase(s)),
-                                        p.tips ? ` + ${money(p.tips)} tips` : "")),
-                                React.createElement("input", { type: "number", min: "0", step: "1", defaultValue: p.tips || "", placeholder: "tips", onBlur: (e) => actions.setTip(s.id, parseFloat(e.target.value) || 0), style: { ...inputStyle, width: 64, padding: "5px 7px", fontSize: 12.5 } }),
+                                        p.tips ? ` + ${money(p.tips)} tips` : "",
+                                        p.catering ? ` + ${money(p.catering)} catering` : "")),
+                                React.createElement("input", { key: isPrepShift(s) ? "c" : "t", type: "number", min: "0", step: "1", defaultValue: (isPrepShift(s) ? p.catering : p.tips) || "", placeholder: isPrepShift(s) ? "catering" : "tips", title: isPrepShift(s) ? "Prep shifts earn catering tips, not daily tips" : "Tips for this shift", onBlur: (e) => { const v = parseFloat(e.target.value) || 0; isPrepShift(s) ? actions.setCateringTips([{ shiftId: s.id, amount: v }]) : actions.setTip(s.id, v); }, style: { ...inputStyle, width: 64, padding: "5px 7px", fontSize: 12.5 } }),
                                 React.createElement("div", { style: { width: 64, textAlign: "right", fontWeight: 700, fontSize: 13, color: C.ink } }, money(sTotal(s))),
                                 React.createElement("button", { className: "cw-iconbtn", title: "Remove this shift from pay", onClick: () => { if (window.confirm(`Remove ${dlabel(s.date)} · ${s.role} from ${u?.name || "this person"}'s pay? This deletes the shift.`))
                                         actions.deleteShift(s.id); } },
@@ -1455,7 +1484,8 @@ function PayrollView({ db, actions }) {
                                 React.createElement("div", { style: { fontSize: 11.5, color: C.muted } }, userPaid ? "They get a paid notification" : "Slide when their money has gone out")),
                             React.createElement(AffirmCluster, { shifts: shifts, db: db }))));
             }))),
-            tipsModal && React.createElement(TipsModal, { db: db, weekKeys: weekKeys, onClose: () => setTipsModal(false), actions: actions }))));
+            tipsModal && React.createElement(TipsModal, { db: db, weekKeys: weekKeys, onClose: () => setTipsModal(false), actions: actions }),
+            cateringModal && React.createElement(CateringModal, { db: db, week: week, onClose: () => setCateringModal(false), actions: actions }))));
 }
 function MyPayView({ db, me, actions }) {
     const [offset, setOffset] = useState(0);
@@ -1464,7 +1494,7 @@ function MyPayView({ db, me, actions }) {
     const shifts = db.shifts.filter((s) => weekKeys.includes(s.date) && s.userId === me.id).sort((a, b) => a.date.localeCompare(b.date));
     const sBase = (s) => hoursWorked(db, s) * me.rate;
     const base = shifts.reduce((a, s) => a + sBase(s), 0);
-    const tips = shifts.reduce((a, s) => a + (payFor(db, s.id).tips || 0), 0);
+    const tips = shifts.reduce((a, s) => a + tipsOf(db, s.id), 0);
     const total = base + tips;
     const hrs = shifts.reduce((a, s) => a + hoursWorked(db, s), 0);
     const paid = shifts.length > 0 && shifts.every((s) => payFor(db, s.id).paid);
@@ -1503,8 +1533,9 @@ function MyPayView({ db, me, actions }) {
                         hoursWorked(db, s),
                         "h \u00D7 ",
                         money(me.rate),
-                        p.tips ? ` + ${money(p.tips)} tips` : "")),
-                React.createElement("div", { style: { fontWeight: 700, fontSize: 13, color: C.ink } }, money(sBase(s) + (p.tips || 0))));
+                        p.tips ? ` + ${money(p.tips)} tips` : "",
+                        p.catering ? ` + ${money(p.catering)} catering tips` : "")),
+                React.createElement("div", { style: { fontWeight: 700, fontSize: 13, color: C.ink } }, money(sBase(s) + tipsOf(db, s.id))));
         }))),
         shifts.length > 0 && React.createElement("div", { className: "cw-card", style: { display: "flex", alignItems: "center", gap: 11 } },
             React.createElement(Toggle, { on: iAffirmed, color: C.green, onClick: () => shifts.forEach((s) => actions.affirmPay(s.id, !iAffirmed)) }),
@@ -1661,7 +1692,7 @@ function RecordsView({ db, actions }) {
         const shifts = db.shifts.filter((s) => s.userId === u.id && keys.includes(s.date));
         if (!shifts.length)
             return { state: "none", total: 0, shifts };
-        const total = shifts.reduce((a, s) => a + hoursWorked(db, s) * u.rate + (payFor(db, s.id).tips || 0), 0);
+        const total = shifts.reduce((a, s) => a + hoursWorked(db, s) * u.rate + tipsOf(db, s.id), 0);
         const allPaid = shifts.every((s) => payFor(db, s.id).paid);
         return { state: allPaid ? "paid" : "due", total, shifts };
     };
@@ -1669,7 +1700,7 @@ function RecordsView({ db, actions }) {
     const fg = { paid: C.green, due: C.danger, none: C.muted };
     return (React.createElement("div", null,
         React.createElement("div", { style: { fontSize: 12.5, color: C.muted, marginBottom: 12 } },
-            "Weekly totals per person (wages + tips). ",
+            "Weekly totals per person (wages + tips + catering tips). ",
             React.createElement("b", { style: { color: C.green } }, "Green"),
             " = fully paid \u00B7 ",
             React.createElement("b", { style: { color: C.danger } }, "red"),
@@ -1696,7 +1727,7 @@ function RecordsView({ db, actions }) {
         detail && (React.createElement(Modal, { title: `${detail.u.name} · ${weekLabel(detail.wk)}`, onClose: () => setDetail(null) },
             detail.c.shifts.sort((a, b) => a.date.localeCompare(b.date)).map((s, i) => {
                 const p = payFor(db, s.id);
-                const amt = hoursWorked(db, s) * detail.u.rate + (p.tips || 0);
+                const amt = hoursWorked(db, s) * detail.u.rate + tipsOf(db, s.id);
                 return React.createElement("div", { key: s.id, style: { display: "flex", alignItems: "center", gap: 10, padding: "9px 0", borderBottom: `1px solid ${C.boneSoft}` } },
                     React.createElement("div", { style: { flex: 1 } },
                         React.createElement("div", { style: { fontSize: 13, fontWeight: 600, color: C.ink } },
@@ -1707,7 +1738,8 @@ function RecordsView({ db, actions }) {
                             hoursWorked(db, s),
                             "h \u00D7 ",
                             money(detail.u.rate),
-                            p.tips ? ` + ${money(p.tips)} tips` : "")),
+                            p.tips ? ` + ${money(p.tips)} tips` : "",
+                            p.catering ? ` + ${money(p.catering)} catering tips` : "")),
                     React.createElement("div", { style: { textAlign: "right" } },
                         React.createElement("div", { style: { fontWeight: 700, fontSize: 13, color: C.ink } }, money(amt)),
                         React.createElement("span", { className: "cw-pill", style: { background: p.paid ? C.greenSoft : "#F3DDDB", color: p.paid ? C.green : C.danger } }, p.paid ? "Paid" : "Owed")),
@@ -1754,14 +1786,27 @@ function TipsModal({ db, weekKeys, onClose, actions }) {
         Object.keys(clockedMs).forEach((u) => { basis[u] = clockedMs[u] / 3600000; });
     else
         dayShifts.forEach((s) => { basis[s.userId] = (basis[s.userId] || 0) + hoursBetween(s.start, s.end); });
+    // Prep shifts sit out of the daily pool (they share the weekly catering pool instead).
+    // Someone with both kinds of shift only counts here for the non-prep part of their day.
+    Object.keys(basis).forEach((uid) => {
+        const mine = dayShifts.filter((s) => s.userId === uid);
+        const tot = mine.reduce((a, s) => a + hoursBetween(s.start, s.end), 0);
+        const prep = mine.filter(isPrepShift).reduce((a, s) => a + hoursBetween(s.start, s.end), 0);
+        basis[uid] *= tot ? 1 - prep / tot : 1;
+        if (basis[uid] < 0.005)
+            delete basis[uid];
+    });
     const totalH = Object.values(basis).reduce((a, b) => a + b, 0);
     const amt = parseFloat(pool) || 0;
     const userById = (id) => db.users.find((u) => u.id === id);
-    const rows = Object.keys(basis).map((uid) => ({ uid, h: basis[uid], share: totalH ? (basis[uid] / totalH) * amt : 0, shifts: dayShifts.filter((s) => s.userId === uid) }));
+    const rows = Object.keys(basis).map((uid) => ({ uid, h: basis[uid], share: totalH ? (basis[uid] / totalH) * amt : 0, shifts: dayShifts.filter((s) => s.userId === uid && !isPrepShift(s)) }));
     const unassignable = rows.filter((r) => r.shifts.length === 0);
     function distribute() {
         if (!amt || !totalH)
             return;
+        // Clear any daily tips left on prep shifts from before the catering split existed.
+        dayShifts.filter((s) => isPrepShift(s) && payFor(db, s.id).tips)
+            .forEach((s) => actions.setTip(s.id, 0));
         rows.forEach((r) => {
             if (!r.shifts.length)
                 return;
@@ -1781,7 +1826,7 @@ function TipsModal({ db, weekKeys, onClose, actions }) {
                 usingClock ? "clocked" : "scheduled",
                 " hours \u00F7 the team's ",
                 usingClock ? "clocked" : "scheduled",
-                " hours that day) \u00D7 the pool.")),
+                " hours that day) \u00D7 the pool. Prep shifts are left out. They share the weekly catering tips instead.")),
         React.createElement(Field, { label: "Day" },
             React.createElement("input", { type: "date", style: inputStyle, value: date, onChange: (e) => setDate(e.target.value) })),
         React.createElement(Field, { label: "Total tips that day ($)" },
@@ -1801,6 +1846,80 @@ function TipsModal({ db, weekKeys, onClose, actions }) {
         React.createElement("div", { style: { display: "flex", gap: 9, justifyContent: "flex-end", marginTop: 8 } },
             React.createElement(Btn, { variant: "ghost", onClick: onClose }, "Cancel"),
             React.createElement(Btn, { onClick: distribute, disabled: !amt || !totalH || rows.every((r) => !r.shifts.length) }, "Split tips"))));
+}
+/* Catering tips: prep staff don't share the daily pool. Each day gets its own catering amount,
+   the days add up to one weekly total, and that total is split by each prep shift's share of
+   all prep hours worked that week. */
+function CateringModal({ db, week, onClose, actions }) {
+    const keys = week.map(toKey);
+    const [amts, setAmts] = useState(() => Object.fromEntries(keys.map((k) => [k, db.cateringTips?.[k] ? String(db.cateringTips[k]) : ""])));
+    const total = keys.reduce((a, k) => a + (parseFloat(amts[k]) || 0), 0);
+    const prepShifts = db.shifts.filter((s) => keys.includes(s.date) && isPrepShift(s));
+    const hrs = {};
+    prepShifts.forEach((s) => { hrs[s.id] = shiftHours(db, s); });
+    const totalH = Object.values(hrs).reduce((a, b) => a + b, 0);
+    // cents per shift, with any rounding leftover going to the longest shift so the pool adds up exactly
+    const cents = {};
+    if (totalH > 0 && total > 0) {
+        const totalCents = Math.round(total * 100);
+        let used = 0, biggest = null;
+        prepShifts.forEach((s) => {
+            cents[s.id] = Math.floor((hrs[s.id] / totalH) * totalCents);
+            used += cents[s.id];
+            if (!biggest || hrs[s.id] > hrs[biggest])
+                biggest = s.id;
+        });
+        if (biggest)
+            cents[biggest] += totalCents - used;
+    }
+    const people = {};
+    prepShifts.forEach((s) => {
+        const r = (people[s.userId] = people[s.userId] || { uid: s.userId, h: 0, c: 0 });
+        r.h += hrs[s.id];
+        r.c += cents[s.id] || 0;
+    });
+    const rows = Object.values(people).sort((a, b) => b.h - a.h);
+    const userById = (id) => db.users.find((u) => u.id === id);
+    const [saving, setSaving] = useState(false);
+    async function split() {
+        setSaving(true);
+        const days = keys.map((k) => ({ date: k, amount: parseFloat(amts[k]) || 0 }))
+            .filter((d) => d.amount > 0 || db.cateringTips?.[d.date]);
+        const shiftRows = prepShifts.map((s) => ({ shiftId: s.id, amount: (cents[s.id] || 0) / 100 }));
+        // a shift that is no longer prep shouldn't keep an old catering cut
+        db.shifts.filter((s) => keys.includes(s.date) && !isPrepShift(s) && payFor(db, s.id).catering)
+            .forEach((s) => shiftRows.push({ shiftId: s.id, amount: 0 }));
+        if (days.length)
+            await actions.setCateringDays(days);
+        if (shiftRows.length)
+            await actions.setCateringTips(shiftRows);
+        setSaving(false);
+        onClose();
+    }
+    return (React.createElement(Modal, { title: "Weekly catering tips", onClose: onClose },
+        React.createElement("div", { style: { background: C.boneSoft, border: `1px solid ${C.line}`, borderRadius: 9, padding: "11px 13px", marginBottom: 14, fontSize: 12.5, color: C.muted, display: "flex", gap: 8 } },
+            React.createElement(Coffee, { size: 16, style: { flexShrink: 0, color: C.maroon } }),
+            React.createElement("span", null, "Enter catering tips for each day. The week's total is split among prep staff. Each cut = (their prep hours ÷ all prep hours this week) × the weekly total.")),
+        React.createElement("div", { style: { fontWeight: 700, fontSize: 13, color: C.ink, marginBottom: 6 } }, weekLabel(week)),
+        keys.map((k) => React.createElement("div", { key: k, style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, padding: "5px 0" } },
+            React.createElement("span", { style: { fontSize: 13, color: C.ink } }, dlabel(k)),
+            React.createElement("input", { type: "number", min: "0", step: "0.01", style: { ...inputStyle, width: 110 }, value: amts[k], placeholder: "$0", onChange: (e) => setAmts((a) => ({ ...a, [k]: e.target.value })) }))),
+        React.createElement("div", { style: { display: "flex", justifyContent: "space-between", fontWeight: 700, fontSize: 14, color: C.ink, borderTop: `1px solid ${C.line}`, margin: "8px 0 12px", paddingTop: 9 } },
+            React.createElement("span", null, "Weekly catering total"),
+            React.createElement("span", null, money(total))),
+        rows.length === 0 && React.createElement("p", { style: { fontSize: 12.5, color: C.danger } }, "No Prep shifts this week, so there is nobody to split catering tips between."),
+        rows.length > 0 && total > 0 && (React.createElement("div", { className: "cw-card", style: { marginBottom: 12 } }, rows.map((r) => React.createElement("div", { key: r.uid, style: { display: "flex", justifyContent: "space-between", fontSize: 13, padding: "5px 0", color: C.ink } },
+            React.createElement("span", null,
+                userById(r.uid)?.name || "?",
+                " · ",
+                r.h.toFixed(2),
+                "h · ",
+                totalH ? Math.round((r.h / totalH) * 1000) / 10 : 0,
+                "%"),
+            React.createElement("b", null, money(r.c / 100)))))),
+        React.createElement("div", { style: { display: "flex", gap: 9, justifyContent: "flex-end", marginTop: 8 } },
+            React.createElement(Btn, { variant: "ghost", onClick: onClose }, "Cancel"),
+            React.createElement(Btn, { onClick: split, disabled: saving || !(total > 0) || totalH <= 0 }, "Split catering tips"))));
 }
 /* ---------------- NEWS ---------------- */
 function NewsView({ db, me, isEmployer, actions }) {
